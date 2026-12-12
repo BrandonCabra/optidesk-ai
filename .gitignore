@@ -1,0 +1,37 @@
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Variables de entorno y credenciales
+.env
+.env.*
+!.env.example
+.aws/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Pruebas
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Calidad de código
+.ruff_cache/
+.bandit/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Editores
+.vscode/
+.idea/
+
+# Sistema operativo
+.DS_Store
+Thumbs.db

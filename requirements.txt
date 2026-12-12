@@ -1,0 +1,9 @@
+pandas>=2.2.0
+numpy>=2.0.0
+pydantic>=2.7.0
+boto3>=1.35.0
+streamlit>=1.38.0
+plotly>=5.24.0
+pytest>=8.3.0
+ruff>=0.6.0
+bandit>=1.7.9
