@@ -174,9 +174,10 @@ primera regla que incumple):
 Activos sin tickets son válidos y se conservan (Req 1.7).
 
 **Criterio de período de observación:** un ticket pertenece al período si su
-`open_date` está dentro del intervalo `[obs_start, obs_end]`. La duración de
-resolución (`resolution_hours`) es la registrada en el ticket, independientemente
-de si `close_date` cae fuera del período.
+`open_date` está dentro del intervalo `[obs_start, obs_end)` —inicio
+inclusivo, fin exclusivo—. La duración de resolución (`resolution_hours`) es
+la registrada en el ticket, independientemente de si `close_date` cae fuera
+del período.
 
 ---
 
@@ -213,7 +214,8 @@ def compute_global_kpis(ifo_df: pd.DataFrame) -> dict: ...
 **Pipeline interno de `compute_ifo`:**
 
 ```
-1. Filtrar tickets al período de observación [obs_start, obs_end]
+1. Filtrar tickets al período de observación [obs_start, obs_end)
+   — inicio inclusivo, fin exclusivo; criterio: open_date
 2. Cargar tickets del historial previo (ventana de recurrence_window_days antes de obs_start)
 3. Llamar a mark_recurrent_tickets con tickets_obs + tickets_hist
 4. Descartar tickets_hist del conteo; conservar solo is_recurrent para tickets_obs
@@ -224,7 +226,8 @@ def compute_global_kpis(ifo_df: pd.DataFrame) -> dict: ...
 8. H_raw = resolution_hours_total / asset_count
 9. F_norm = percentile_rank(F_raw, method="average")  — solo grupos con ticket_count > 0
 10. H_norm = percentile_rank(H_raw, method="average") — solo grupos con ticket_count > 0
-11. R = recurrent_count / ticket_count  (0 si ticket_count == 0 o == 1)
+11. R = recurrent_count / ticket_count  cuando ticket_count > 0; R = 0 si ticket_count == 0
+    — un grupo con un único ticket puede tener R > 0 si ese ticket es recurrente
 12. IFO = 100 × (w_F × F_norm + w_H × H_norm + w_R × R)
     — grupos con ticket_count == 0 → IFO = 0
 13. is_critical = ifo_score > ifo_critical_threshold
@@ -238,7 +241,7 @@ def compute_global_kpis(ifo_df: pd.DataFrame) -> dict: ...
 ```python
 InterventionType = Literal["MAINTENANCE", "REIMAGE", "REPLACE"]
 
-@dataclass
+@dataclass(frozen=True)
 class InterventionOption:
     asset_id: str
     intervention: InterventionType
@@ -256,33 +259,53 @@ class SimulationResult:
     assumptions: dict           # supuestos del modelo para display
 
 def build_options(
-    ifo_df: pd.DataFrame,
     assets: pd.DataFrame,
     tickets: pd.DataFrame,
+    ifo_df: pd.DataFrame,
     settings: AppSettings,
-) -> list[list[InterventionOption]]:
+    reference_date: datetime,
+) -> tuple[list[list[InterventionOption]], int]:
     """
     Construye los grupos de opciones del MCKP: una lista por activo elegible.
+    Retorna (groups, min_cost_usd).
 
-    Elegibilidad para el MVP:
-    - El activo pertenece a un grupo con `is_critical = True`.
-    - El activo pertenece a un grupo con `insufficient_sample = False`.
-      Los activos de grupos con muestra insuficiente quedan excluidos del
-      simulador en el MVP; siguen siendo visibles en el dashboard con su
-      indicador de advertencia ⚠️ intacto.
-    - El activo tiene `resolution_hours > 0` registradas en los últimos
-      `observation_days` días (determinado por `open_date` dentro del
-      período de observación).
-    - Cada activo elegible produce exactamente tres opciones: MAINTENANCE,
-      REIMAGE, REPLACE.
-    - Si no existen activos elegibles, retorna una lista vacía y el
-      simulador mostrará un mensaje informativo (Req 6.7 extendido).
-    - El número de activos elegibles se limita a optimizer_max_candidates
-      (valor inicial: 300). Si se supera, se seleccionan los 300 activos con
-      mayor suma de `resolution_hours` individual acumulada durante el período
-      de observación, calculada a nivel de `asset_id` —no a nivel de grupo—.
-      Los activos con igual suma se ordenan por `asset_id` ascendente para
-      garantizar determinismo.
+    reference_date define el extremo derecho de la ventana de observación,
+    de forma idéntica a compute_ifo():
+      obs_end   = reference_date          (exclusivo)
+      obs_start = reference_date − timedelta(days=settings.observation_days)  (inclusivo)
+
+    Paso 1 — Join activos con grupos IFO:
+      Merge many-to-one entre `assets` e `ifo_df` usando las cinco dimensiones
+      (site, manufacturer, model, os_name, os_version). Propaga `is_critical`
+      e `insufficient_sample`. Precondición: `ifo_df` tiene exactamente una
+      fila por combinación única; si hay duplicados se lanza ValueError antes
+      del merge.
+
+    Paso 2 — Horas por asset_id:
+      Filtrar tickets con obs_start ≤ open_date < obs_end (misma ventana que
+      compute_ifo; sin incluir historial de reincidencia). Agregar por
+      asset_id: sum(resolution_hours) → hours_asset_90d.
+
+    Elegibilidad:
+      is_critical = True  AND  insufficient_sample = False  AND  hours_asset_90d > 0
+
+    Paso 3 — Límite y orden determinista de candidatos:
+      a) Ordenar elegibles por hours_asset_90d DESC, asset_id ASC.
+         Tomar los primeros optimizer_max_candidates (300).
+         min_cost_usd se calcula sobre este subconjunto final.
+      b) Reordenar los 300 seleccionados por asset_id ASC.
+         Precondición obligatoria para solve_mckp: el índice de posición
+         en `groups` debe coincidir con el orden lexicográfico de asset_id,
+         de modo que la reconstrucción hacia adelante procese siempre los
+         asset_id menores primero.
+
+    Paso 4 — Construir opciones:
+      Por cada activo candidato (en orden asset_id ASC), tres InterventionOption
+      siempre en el orden fijo: MAINTENANCE(0), REIMAGE(1), REPLACE(2).
+      Leer costos de assets (ya validados int > 0 por ingestion.py).
+
+    Si no hay candidatos: retornar ([], 0).
+    min_cost_usd = min(opt.cost_usd for group in groups for opt in group).
     """
 
 def solve_mckp(
@@ -290,35 +313,259 @@ def solve_mckp(
     budget_usd: int,
 ) -> SimulationResult:
     """
-    Programación dinámica O(n × B) donde n = activos elegibles, B = presupuesto.
+    MCKP con semántica "hasta b USD", DP de sufijos y reconstrucción
+    hacia adelante. n ≤ 300 activos, k = 3 opciones, B ≤ 10 000.
 
-    Invariante de implementación (MCKP):
-    - Se mantiene un array dp[0..B] donde dp[b] = máximo de horas recuperadas
-      con exactamente b USD de presupuesto usado.
-    - Para cada activo i, dp se actualiza usando exclusivamente los valores de
-      dp de la iteración anterior (dp_prev), de modo que las opciones del activo
-      i solo compiten entre sí y nunca se suman. Esto garantiza que un mismo
-      activo no recibe dos intervenciones.
-    - La opción de no intervenir sobre un activo i equivale a copiar dp_prev[b]
-      sin modificación; siempre está disponible como alternativa.
-    - Tras la actualización de cada activo, dp_prev se reemplaza por dp.
+    ── PRECONDICIÓN ──────────────────────────────────────────────────────────
+    Los activos en `groups` deben estar en orden asset_id ASC (garantizado
+    por build_options paso 3b). Las opciones dentro de cada grupo deben
+    estar en el orden fijo MAINTENANCE(0), REIMAGE(1), REPLACE(2).
 
-    Desempate: mayor horas → menor costo → asset_id asc → MAINTENANCE < REIMAGE < REPLACE.
-    Mide y registra en log el tiempo de ejecución.
+    ── PRECISIÓN NUMÉRICA ────────────────────────────────────────────────────
+    Cada opción convierte hours_recovered a milihoras UNA SOLA VEZ antes de
+    construir dp_suf, y ese valor se reutiliza sin recalcular en la
+    reconstrucción:
+      milli_h[opt] = round(opt.hours_recovered * 1000)
+    Validaciones previas a la conversión:
+      - hours_recovered debe ser un float finito (no NaN, no inf).
+      - hours_recovered ≥ 0.0 (garantizado por ingestion.py Req 1.8).
+    Precisión interna: 0.001 horas exactas. No se impone un mínimo artificial
+    de 1 milihora; una opción con hours_recovered = 0.0004 produce milli_h = 0
+    y nunca mejora dp_suf (comparación estricta > contra la base cero).
+    Toda la DP opera en int64. No hay comparaciones float en la DP.
+    Conversión de salida: hours_display = total_milli_h / 1000.0
+
+    ── DEFINICIÓN dp_suf ─────────────────────────────────────────────────────
+    dp_suf[i][b] = máximas milihoras recuperables usando los activos
+                   i, i+1, … n-1 con hasta b USD en total.
+
+    Casos base:
+      dp_suf[n][b] = 0  para todo b ∈ [0, B]
+
+    Recurrencia (construcción de n-1 hacia 0):
+      dp_suf[i][b] = max(
+          dp_suf[i+1][b],                                  ← no intervenir i
+          max{ dp_suf[i+1][b - c] + mh  |  (c,mh) ∈ opts_i,  c ≤ b }
+      )
+
+    Almacenamiento: sólo dos filas contiguas (dp_cur y dp_nxt) durante la
+    construcción, más la matriz completa dp_suf[n+1, B+1] int64 para la
+    reconstrucción. No se conserva dp_all ni choice.
+    Memoria: dp_suf como int64[(n+1) × (B+1)] ≈ 24 MB para n=300, B=10 000.
+
+    ── CONSTRUCCIÓN dp_suf (vectorizada) ────────────────────────────────────
+    # Paso 0: pre-calcular milli_h para todas las opciones (una sola vez).
+    # InterventionOption es frozen=True → es hashable → puede usarse como clave.
+    # Si en alguna revisión se elimina frozen=True, usar la clave compuesta
+    # (opt.asset_id, opt.intervention) que siempre es hashable.
+    milli_h_map: dict[InterventionOption, int] = {
+        opt: round(opt.hours_recovered * 1000)
+        for group in groups
+        for opt in group
+    }
+
+    dp_suf[n] = np.zeros(B+1, dtype=np.int64)
+
+    Para i de n-1 a 0:
+      dp_suf[i] = dp_suf[i+1].copy()          ← base: no intervenir i
+      Para cada opción k ∈ groups[i] (orden MAINT→REIMAGE→REPLACE):
+        c = k.cost_usd
+        h = milli_h_map[k]
+        si c > B: continue        ← guard: evita segmentos de dimensión cero
+                                     o negativa cuando un costo individual
+                                     supera el presupuesto máximo global
+        # Comparación estricta > durante construcción:
+        candidato = dp_suf[i+1][0 : B+1-c] + h
+        mejora    = candidato > dp_suf[i][c : B+1]
+        dp_suf[i][c : B+1][mejora] = candidato[mejora]
+      # La comparación estricta > preserva el primer k que alcanzó el valor
+      # máximo; como se procesa en orden MAINT<REIMAGE<REPLACE, ante empate
+      # en mh el índice menor ya ganó en la iteración anterior y no se
+      # sobreescribe (ver criterio 4 en Reconstrucción).
+
+    ── SELECCIÓN DE b_opt ────────────────────────────────────────────────────
+    b_opt = np.argmax(dp_suf[0])
+    Si hay varios b con dp_suf[0][b] == dp_suf[0][b_opt]:
+      b_opt = menor de ellos   ← np.argmax retorna el primero (menor índice)
+    Esto implementa el criterio 2: menor costo total.
+
+    ── RECONSTRUCCIÓN HACIA ADELANTE ─────────────────────────────────────────
+    Precondición: groups ordenado por asset_id ASC → procesar de i=0 a n-1
+    equivale a procesar de menor a mayor asset_id.
+
+    b    ← b_opt
+    plan ← []
+
+    Para i de 0 a n-1:
+      objetivo = dp_suf[i][b]      ← mh óptimas con activos i…n-1 y hasta b USD
+
+      # ¿Puede alguna intervención conservar el óptimo?
+      intervino = False
+      Para k = 0, 1, 2 (MAINTENANCE, REIMAGE, REPLACE):
+        c = groups[i][k].cost_usd
+        h = milli_h_map[groups[i][k]]
+        # Guard de costo y comparación == durante reconstrucción:
+        si c ≤ b y dp_suf[i+1][b - c] + h == objetivo:
+          plan.append(groups[i][k])
+          b -= c
+          intervino = True
+          break          ← primera opción válida; orden MAINT<REIMAGE<REPLACE
+                           garantiza criterio 4; y asset_id menor (pos menor)
+                           fue procesado antes por el bucle externo (criterio 3)
+
+      si no intervino:
+        # No intervenir activo i; b no cambia; dp_suf[i+1][b] == objetivo
+        continuar
+
+    ── POR QUÉ ESTO GARANTIZA LOS CUATRO CRITERIOS ──────────────────────────
+
+    Criterio 1 (mayor mh):
+      dp_suf[0][b_opt] = max(dp_suf[0]), garantizado por argmax.
+
+    Criterio 2 (menor costo):
+      np.argmax devuelve el índice menor cuando hay empate → b_opt es el
+      menor presupuesto que alcanza el máximo de mh. Como dp_suf[0] tiene
+      semántica "hasta b", si un plan de costo real c* produce el máximo de
+      mh, entonces dp_suf[0][c*] = máximo; y c* ≤ b_opt ≤ c* → b_opt = c*.
+
+    Criterio 3 (lexicográfico por asset_id):
+      Groups está en orden asset_id ASC. El bucle externo procesa i=0,1,…n-1.
+      En cada i, el algoritmo intenta intervenir el activo i si puede hacerlo
+      conservando el óptimo (dp_suf[i+1][b-c]+h == dp_suf[i][b]). Si puede,
+      lo interviene y avanza. Si no puede, lo omite. Esta estrategia "greedy
+      sobre dp_suf" es correcta porque:
+        Si dp_suf[i+1][b-c]+h == dp_suf[i][b], existe al menos un plan óptimo
+        que incluye al activo i; y como i tiene el menor asset_id aún no
+        decidido, incluirlo produce la secuencia lexicográficamente menor.
+
+    Criterio 4 (tipo: MAINT < REIMAGE < REPLACE):
+      El bucle interno itera k=0,1,2 y hace break en la primera opción válida.
+      Ante empate en mh (mh[0]==mh[1]), k=0 se evalúa primero y satisface la
+      condición → se toma MAINTENANCE. REIMAGE sólo se elige si MAINTENANCE
+      no satisface la condición.
+
+    ── EJEMPLO: empate en horas y costo, distintos asset_id ─────────────────
+    Tres activos en groups (ya ordenados por asset_id ASC):
+      pos 0 → asset_id "A", MAINT: 60 USD, 4 000 mh
+      pos 1 → asset_id "B", MAINT: 60 USD, 4 000 mh
+      pos 2 → asset_id "C", MAINT: 60 USD, 4 000 mh
+    Presupuesto B = 120 USD.
+
+    Construcción dp_suf (sólo columnas relevantes):
+      dp_suf[3][b] = 0 ∀b
+      dp_suf[2]: [0,…,0, 4000(b≥60),…, 4000]
+      dp_suf[1]: b<60→dp_suf[2][b]; 60≤b<120→4000; b=120→8000
+      dp_suf[0]: b<60→dp_suf[1][b]; b=60→4000; b=120→8000
+
+    b_opt = 120 (menor b con dp_suf[0][b] = 8000).
+
+    Reconstrucción:
+      i=0 (A): objetivo=dp_suf[0][120]=8000; c=60,h=4000;
+               dp_suf[1][60]+4000 = 4000+4000 = 8000 == objetivo → intervenir A.
+               b=60, plan=[A-MAINT].
+      i=1 (B): objetivo=dp_suf[1][60]=4000; c=60,h=4000;
+               dp_suf[2][0]+4000 = 0+4000 = 4000 == objetivo → intervenir B.
+               b=0, plan=[A-MAINT, B-MAINT].
+      i=2 (C): objetivo=dp_suf[2][0]=0; c=60>b=0 → no intervenir.
+
+    Plan final: {A, B}. Costo: 120. Lexicográficamente menor que {A,C} y {B,C}. ✓
+
+    ── EJEMPLO: desempate por tipo de intervención ───────────────────────────
+    Para demostrar el criterio 4 de forma pura, los tres tipos deben tener
+    exactamente el mismo cost_usd y las mismas milihoras, de modo que los
+    criterios 1, 2 y 3 ya estén empatados y sólo quede el orden de acción:
+
+      asset_id "X":
+        MAINT:  60 USD, 3 000 mh   ← mismo costo, misma mh que REIMAGE
+        REIMAGE:60 USD, 3 000 mh
+        REPLACE:60 USD, 3 000 mh
+    Presupuesto B = 60 USD.
+
+    dp_suf[1][b] = 0 ∀b (sólo hay un activo; dp_suf[1] es la fila base).
+    dp_suf[0][b < 60] = 0.
+    Procesando k=0 (MAINT, c=60, h=3000):
+      candidato[0] = dp_suf[1][0] + 3000 = 3000
+      mejora: 3000 > dp_suf[0][60] (= 0) → dp_suf[0][60] = 3000.
+    Procesando k=1 (REIMAGE, c=60, h=3000):
+      candidato[0] = dp_suf[1][0] + 3000 = 3000
+      mejora: 3000 > dp_suf[0][60] (= 3000) → False. No sobreescribe.
+    Procesando k=2 (REPLACE): igual → no sobreescribe.
+
+    b_opt = 60.
+    Reconstrucción i=0 (X):
+      objetivo = dp_suf[0][60] = 3000.
+      k=0 (MAINT, c=60, h=3000): dp_suf[1][0]+3000=3000==3000 → intervenir.
+      break.
+    Plan: {X-MAINT}. ✓  REIMAGE y REPLACE nunca se evalúan (break en k=0).
+
+    ── EJEMPLO: activo que no puede alcanzar el óptimo ──────────────────────
+    Dos activos:
+      pos 0 → asset_id "A", MAINT: 100 USD, 2 000 mh
+      pos 1 → asset_id "B", MAINT:  50 USD, 5 000 mh
+    Presupuesto B = 80 USD.
+
+    dp_suf[2][b] = 0 ∀b
+    dp_suf[1][b]: b<50→0; b≥50→5000
+    dp_suf[0][b]: b<50→0; 50≤b<100→5000; b≥100→5000
+                  (A cuesta 100 > B=80; no puede tomarse)
+
+    b_opt = 50. Reconstrucción:
+      i=0 (A): objetivo=dp_suf[0][50]=5000; c=100>b=50 → no puede.
+               k=0 no cumple c≤b → intervino=False → omitir A.
+      i=1 (B): objetivo=dp_suf[1][50]=5000; c=50,h=5000;
+               dp_suf[2][0]+5000=5000==5000 → intervenir B.
+    Plan: {B}. Costo: 50. ✓
+
+    ── FINALIZACIÓN ──────────────────────────────────────────────────────────
+    total_milli_h = sum(milli_h(opt) for opt in plan)
+    total_hours   = total_milli_h / 1000.0
+    roi_per_item  = [compute_roi(opt, settings.support_hourly_cost_usd) for opt in plan]
+    Registrar en log: n, B, b_opt, total_milli_h, elapsed_seconds.
     """
 
 def compute_roi(option: InterventionOption, support_hourly_cost_usd: float) -> float:
-    """ROI = (horas × tarifa − costo) / costo  — costo siempre > 0."""
+    """
+    ROI = (hours_recovered × support_hourly_cost_usd − cost_usd) / cost_usd
+    Precondición: cost_usd > 0 (garantizado por validación Req 1.11).
+    hours_recovered es el valor en horas decimales (float), no milihoras.
+    El ROI puede ser negativo. No forma parte del objetivo del optimizador;
+    es indicador financiero complementario calculado post-selección.
+    """
 ```
 
-**Complejidad y límites del MVP:** O(n × B) en tiempo y espacio, con
-n ≤ `optimizer_max_candidates` (valor inicial: 300 activos) y
-B ≤ `optimizer_max_budget_usd` (valor inicial: USD 10 000). La tabla DP
-ocupa aproximadamente 300 × 10 000 × 8 bytes ≈ 24 MB, manejable en memoria.
+**Complejidad y límites del MVP:**
+
+| Fase | Tiempo | Espacio |
+|---|---|---|
+| Construcción dp_suf | O(n × k × B) = 9 M ops | int64[(n+1)×(B+1)] ≈ 24 MB |
+| Reconstrucción hacia adelante | O(n × k) = 900 ops | O(1) auxiliar |
+| **Total** | **O(n × k × B)** | **≈ 24 MB** |
+
+No se conservan simultáneamente `dp_all`, `choice` y `dp_suf`. Sólo se usa
+`dp_suf` (24 MB) más dos vectores auxiliares de trabajo `dp_cur`/`dp_nxt`
+(80 KB cada uno, reutilizados en cada fila). La tabla `choice` no es necesaria
+porque la reconstrucción consulta directamente `dp_suf`.
+
+Con NumPy vectorizado sobre b, el bucle de construcción realiza n×k = 900
+operaciones sobre arrays de 10 001 elementos, con tiempo de ejecución < 100 ms.
+
 **No se garantiza escalabilidad a n = 5 000 activos o B = 100 000 USD sin
-mediciones adicionales.** Si los requerimientos de escala crecen, se deberá
-evaluar una implementación greedy aproximada o reducir el espacio de búsqueda.
+mediciones adicionales.** Si los requerimientos de escala crecen, evaluar
+una implementación greedy aproximada o reducir el espacio de búsqueda.
 El tiempo de ejecución se mide y registra en log en cada invocación.
+
+**Precisión numérica — representación entera escalada:**
+
+| Concepto | Valor |
+|---|---|
+| Escala | 1 000 milihoras por hora (precisión 0.001 h) |
+| Conversión de entrada | `milli_h = round(hours_recovered * 1000)` — una sola vez por opción |
+| Mínimo artificial | Ninguno. `hours_recovered = 0.0004` → `milli_h = 0`; nunca mejora la DP |
+| Validación previa | `hours_recovered` debe ser finito y ≥ 0.0 |
+| Tipo interno DP | `numpy.int64` |
+| Comparación construcción | Entera estricta `>` |
+| Comparación reconstrucción | Entera exacta `==` (mismo `milli_h_map`, sin recálculo) |
+| Conversión de salida | `hours_display = total_milli_h / 1000.0` |
 
 ---
 
@@ -489,7 +736,8 @@ La aplicación se estructura en tres secciones mediante `st.tabs`:
 | Bedrock no disponible | Log sin credenciales; `FALLBACK_MESSAGE` en UI; flujo continúa | 8.5, 8.7 |
 | Presupuesto < mínimo | Mensaje en UI con monto mínimo requerido; no es error fatal | 6.7 |
 | Sin grupos con tickets | KPI "IFO promedio" muestra "Sin datos"; Top-5 vacío | 7.1 |
-| Sin activos elegibles en simulador | Mensaje informativo en Tab 2; no es error fatal | 6.7 |
+| Sin activos elegibles en simulador | Mensaje: "No hay activos elegibles..."; no ejecutar `solve_mckp` | 6.7a |
+| Activos elegibles pero presupuesto < mínimo | Mensaje con monto mínimo requerido; no ejecutar `solve_mckp` | 6.7b |
 
 ---
 
@@ -635,11 +883,12 @@ arbitrarios; verificar rechazo.
 
 ### Property 8: Descarte de resolution_hours inválidas
 
-**Enunciado:** Toda fila de tickets con `resolution_hours ≤ 0` es descartada;
-las filas con `resolution_hours > 0` no son alteradas.
+**Enunciado:** Toda fila de tickets con `resolution_hours ≤ 0` o nula es
+descartada; las filas con `resolution_hours > 0` no son alteradas.
 
-**Estrategia:** Generar DataFrames mixtos con valores positivos y no-positivos;
-verificar que solo sobreviven los positivos.
+**Estrategia:** Generar DataFrames mixtos con valores estrictamente positivos
+y con valores ≤ 0 o nulos; verificar que solo sobreviven los estrictamente
+positivos.
 
 **Validates: Requirements 1.8**
 
@@ -669,13 +918,17 @@ es descartada; las filas con todos los costos > 0 no son alteradas.
 
 ### Property 11: Invariante R ∈ [0, 1]
 
-**Enunciado:** Para cualquier lista de tickets de un grupo, la tasa de
-reincidencia R calculada siempre pertenece al intervalo [0, 1].
+**Enunciado:** Para cualquier lista de tickets de un grupo con al menos un
+ticket observado, la tasa de reincidencia R calculada siempre pertenece al
+intervalo [0, 1]. Un grupo con un único ticket puede tener R = 1.0 si ese
+ticket es recurrente (hay un ticket previo del mismo `asset_id` y `category`
+en la ventana histórica).
 
 **Estrategia:** Generar listas de tickets con `asset_id` y `category`
-arbitrarios; verificar `0 ≤ R ≤ 1`.
+arbitrarios, incluyendo el caso de un solo ticket marcado como recurrente;
+verificar `0 ≤ R ≤ 1`.
 
-**Validates: Requirements 3.3**
+**Validates: Requirements 3.3, 3.4**
 
 ---
 
@@ -735,10 +988,14 @@ del IFO score.
 ### Property 15: Factibilidad del MCKP
 
 **Enunciado:** La solución retornada por `solve_mckp` nunca supera el
-presupuesto: `sum(costos seleccionados) ≤ budget_usd`.
+presupuesto: `sum(costos seleccionados) ≤ budget_usd`. Un presupuesto de
+exactamente `min_cost_usd` (retornado por `build_options`) permite seleccionar
+al menos una intervención. Con presupuesto = B = `optimizer_max_budget_usd`,
+`dp[B]` captura el máximo global de milihoras.
 
-**Estrategia:** Generar grupos de opciones con costos enteros positivos y un
-presupuesto aleatorio; verificar invariante de costo.
+**Estrategia:** Generar grupos con costos enteros positivos y presupuestos
+aleatorios, incluyendo presupuesto exactamente igual al mínimo, presupuesto
+exactamente igual a B y presupuesto cero; verificar invariante de costo.
 
 **Validates: Requirements 6.1, 6.2**
 
@@ -747,11 +1004,12 @@ presupuesto aleatorio; verificar invariante de costo.
 ### Property 16: Optimalidad del MCKP en instancias pequeñas
 
 **Enunciado:** Para instancias con ≤ 5 activos y ≤ 3 opciones por activo,
-`solve_mckp` encuentra la selección con el máximo de horas recuperadas dentro
-del presupuesto (verificado por fuerza bruta).
+`solve_mckp` encuentra la selección con el máximo de milihoras recuperadas
+dentro del presupuesto (verificado por fuerza bruta). En caso de empate en
+milihoras, la solución DP tiene menor o igual costo total que la fuerza bruta.
 
-**Estrategia:** Generar instancias pequeñas, resolver por fuerza bruta y por
-DP; comparar horas recuperadas totales.
+**Estrategia:** Generar instancias pequeñas con y sin empates deliberados en
+horas; resolver por fuerza bruta y por DP; comparar milihoras totales y costo.
 
 **Validates: Requirements 6.1, 6.2**
 
@@ -774,9 +1032,11 @@ resultado es un float finito.
 
 **Enunciado:** Invocar `solve_mckp` dos veces con el mismo input siempre
 produce el mismo resultado (mismos `asset_id`, mismo tipo de intervención,
-mismo orden).
+mismo orden). Esto incluye casos con empates en horas: el criterio
+lexicográfico global garantiza determinismo sin depender de orden de inserción.
 
-**Estrategia:** Generar una instancia aleatoria, llamar `solve_mckp` dos veces,
-comparar listas de selección elemento a elemento.
+**Estrategia:** Generar una instancia aleatoria con empates deliberados en
+horas; llamar `solve_mckp` dos veces; comparar listas de selección elemento
+a elemento.
 
 **Validates: Requirements 6.9**

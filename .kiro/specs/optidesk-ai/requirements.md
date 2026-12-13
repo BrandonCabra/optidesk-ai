@@ -210,8 +210,17 @@ grupo R como:
 R = tickets_recurrentes_del_grupo / tickets_totales_del_grupo
 ```
 
-3.4 IF un grupo tiene exactamente un ticket, THEN THE OptiDesk AI Motor
-Analítico SHALL asignar R = 0 para ese grupo.
+3.4 THE OptiDesk AI Motor Analítico SHALL calcular R como:
+
+```
+R = tickets_recurrentes_del_grupo / tickets_totales_del_grupo
+```
+
+cuando el grupo tenga al menos un ticket observado. Un grupo con un único
+ticket puede tener R > 0 si ese ticket es recurrente (es decir, si existe un
+ticket previo del mismo `asset_id` y `category` dentro de la ventana
+histórica). IF un grupo no tiene ningún ticket observado, THEN THE OptiDesk AI
+Motor Analítico SHALL asignar R = 0.
 
 3.5 THE OptiDesk AI Motor Analítico SHALL utilizar la ventana de reincidencia
 (30 días por defecto) como parámetro configurable.
@@ -302,8 +311,10 @@ modelo.
 6.1 THE OptiDesk AI Simulador SHALL modelar la selección de intervenciones
 como un Multiple-Choice Knapsack Problem (MCKP): para cada activo elegible se
 puede seleccionar como máximo una intervención del conjunto
-`{MAINTENANCE, REIMAGE, REPLACE}` o ninguna, maximizando las horas
-potencialmente recuperadas sin superar el presupuesto. El ROI es un indicador
+`{MAINTENANCE, REIMAGE, REPLACE}` o ninguna (opción de no intervenir),
+maximizando las horas potencialmente recuperadas sin superar el presupuesto.
+La opción de no intervenir no cuenta como intervención financiada y nunca
+activa el mensaje de presupuesto insuficiente. El ROI es un indicador
 financiero complementario, no el objetivo de la optimización.
 
 6.2 THE OptiDesk AI Simulador SHALL resolver el MCKP mediante programación
@@ -319,7 +330,11 @@ recuperadas de cada intervención para un activo como:
 horas_recuperadas = resolution_hours_activo_90d × efectividad_tipo
 ```
 
-donde los valores de efectividad configurables son:
+donde `resolution_hours_activo_90d` es la suma de `resolution_hours` de los
+tickets con `open_date` en el intervalo `[obs_start, obs_end)` —inicio
+inclusivo, fin exclusivo— para ese `asset_id` específico. Este cálculo utiliza
+exactamente la misma ventana temporal que `compute_ifo()` y no incluye tickets
+del historial de reincidencia. Los valores de efectividad configurables son:
 - `MAINTENANCE`: 0.25 (25 %)
 - `REIMAGE`: 0.55 (55 %)
 - `REPLACE`: 0.85 (85 %)
@@ -345,20 +360,41 @@ estimado en USD, horas recuperadas estimadas y ROI calculado.
 de efectividad utilizados, `support_hourly_cost_usd`, horizonte de 90 días y
 la advertencia de que los resultados son proyecciones, no garantías.
 
-6.7 IF el presupuesto ingresado es menor que el costo de la intervención de
-menor costo disponible, THEN THE OptiDesk AI Simulador SHALL informar al
-usuario que el presupuesto es insuficiente y mostrar el monto mínimo requerido
-para la intervención más económica disponible.
+6.7 THE OptiDesk AI Simulador SHALL diferenciar dos situaciones sin
+intervenciones disponibles:
+
+a) IF no existen activos elegibles (ningún activo pertenece a un grupo crítico
+   con muestra suficiente y horas registradas), THEN THE OptiDesk AI Simulador
+   SHALL mostrar el mensaje: "No hay activos elegibles para intervención en
+   los grupos críticos actuales."
+
+b) IF existen activos elegibles pero el presupuesto ingresado es menor que el
+   costo de la intervención de menor costo disponible, THEN THE OptiDesk AI
+   Simulador SHALL mostrar el monto mínimo requerido para la intervención más
+   económica disponible.
+
+En ninguno de los dos casos el sistema lanzará una excepción no controlada.
 
 6.8 WHEN el gerente modifica el valor del presupuesto en el Dashboard, THE
 OptiDesk AI Simulador SHALL recalcular la selección óptima sin requerir
 recarga de página.
 
-6.9 IF dos o más soluciones al MCKP recuperan el mismo número de horas, THE
-OptiDesk AI Simulador SHALL seleccionar la de menor costo total. IF persiste
-el empate en costo, THE OptiDesk AI Simulador SHALL aplicar como criterio
-determinista el orden ascendente de `asset_id` seguido del orden
-`MAINTENANCE` → `REIMAGE` → `REPLACE` para el tipo de intervención.
+6.9 THE OptiDesk AI Simulador SHALL resolver desempates entre planes de
+intervención aplicando el siguiente orden de prioridad estricto:
+
+1. Mayor total de horas recuperadas (objetivo primario).
+2. Menor costo total en USD.
+3. Cuando horas y costo sean iguales, recorrer los `asset_id` candidatos en
+   orden ascendente; en el primer `asset_id` donde los planes difieran —uno
+   incluye el activo y el otro no—, se preferirá el plan que incluye ese
+   activo. Esta regla es equivalente a la reconstrucción hacia adelante del
+   algoritmo DP de sufijos: si intervenir el activo con el `asset_id` más
+   pequeño aún no decidido conserva el valor óptimo, se interviene.
+4. Cuando el mismo activo pueda recibir más de una intervención igualmente
+   válida, se aplicará el orden `MAINTENANCE` → `REIMAGE` → `REPLACE`.
+
+La opción de no intervenir sobre un activo no forma parte del plan y no
+activa ninguno de estos criterios de desempate.
 
 ---
 
