@@ -35,3 +35,6 @@ htmlcov/
 # Sistema operativo
 .DS_Store
 Thumbs.db
+
+# Production test environment
+.venv-prod/

@@ -1,0 +1,22 @@
+[Unit]
+Description=OptiDesk AI - Streamlit Application
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/optidesk-ai
+EnvironmentFile=/etc/optidesk-ai.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/optidesk-ai/.venv/bin/python -m streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+Restart=on-failure
+RestartSec=5
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
