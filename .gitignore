@@ -25,6 +25,9 @@ htmlcov/
 .ruff_cache/
 .bandit/
 
+# Local LLM evaluation results
+evaluation-results/
+
 # Streamlit
 .streamlit/secrets.toml
 
