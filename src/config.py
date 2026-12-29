@@ -41,6 +41,10 @@ class AppSettings(BaseSettings):
     aws_region: str = "us-east-1"
     bedrock_model_id: str = "amazon.nova-lite-v1:0"
 
+    ai_provider: Literal["bedrock", "gemini", "deterministic"] = "bedrock"
+    gemini_api_key: str = ""
+    gemini_model_id: str = "gemini-3.5-flash-lite"
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")

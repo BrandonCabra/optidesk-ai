@@ -1,9 +1,18 @@
 import logging
+import os
 
 import pytest
 from pydantic import ValidationError
 
 from src.config import AppSettings, ConfigurationError
+
+
+@pytest.fixture(autouse=True)
+def isolate_settings_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    field_names = {name.lower() for name in AppSettings.model_fields}
+    for env_name in tuple(os.environ):
+        if env_name.lower() in field_names:
+            monkeypatch.delenv(env_name, raising=False)
 
 
 def test_settings_defaults_match_design() -> None:
@@ -20,16 +29,39 @@ def test_settings_defaults_match_design() -> None:
     )
     assert settings.aws_region == "us-east-1"
     assert settings.bedrock_model_id == "amazon.nova-lite-v1:0"
+    assert settings.ai_provider == "bedrock"
+    assert settings.gemini_api_key == ""
+    assert settings.gemini_model_id == "gemini-3.5-flash-lite"
 
 
 def test_settings_read_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OBSERVATION_DAYS", "120")
     monkeypatch.setenv("LOCAL_DATA_DIR", "tmp/input")
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setenv("GEMINI_MODEL_ID", "gemini-test-model")
 
     settings = AppSettings(_env_file=None)
 
     assert settings.observation_days == 120
     assert str(settings.local_data_dir) == "tmp/input"
+    assert settings.ai_provider == "gemini"
+    assert settings.gemini_api_key == "test-gemini-key"
+    assert settings.gemini_model_id == "gemini-test-model"
+
+
+@pytest.mark.parametrize("ai_provider", ["bedrock", "deterministic"])
+def test_non_gemini_providers_do_not_require_gemini_api_key(
+    ai_provider: str,
+) -> None:
+    settings = AppSettings(_env_file=None, ai_provider=ai_provider)
+
+    assert settings.gemini_api_key == ""
+
+
+def test_invalid_ai_provider_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        AppSettings(_env_file=None, ai_provider="unsupported")
 
 
 def test_invalid_ifo_weight_sum_raises_configuration_error(

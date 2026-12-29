@@ -55,3 +55,4 @@ urllib3==2.8.0
 uvicorn==0.56.0
 watchdog==7.1.1
 websockets==17.4
+google-genai==3.12.0

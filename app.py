@@ -15,6 +15,7 @@ from src.ai_client import (
     FALLBACK_MESSAGE,
     generate_group_diagnosis,
     generate_maintenance_plan,
+    strip_internal_data_delimiters,
 )
 from src.analytics import (
     GROUP_COLUMNS,
@@ -39,7 +40,7 @@ SIMULATION_CACHE_KEY = "simulation_{observation_days}_{budget_usd}"
 
 _DIAGNOSIS_HEADING = re.compile(
     r"(?:^|[\r\n])\s*(?:#{1,3}\s*)?(?:\d+[.)]\s*)?"
-    r"(?:\*\*)?(Hallazgo|Hip[oó]tesis)(?:\*\*)?\s*:?\s*",
+    r"(?:\*\*)?(Hallazgo|Hip[oó]tesis|Acciones\s+recomendadas)(?:\*\*)?\s*:?\s*",
     re.IGNORECASE,
 )
 
@@ -169,7 +170,10 @@ def _display_groups(ifo_df: pd.DataFrame) -> pd.DataFrame:
         {True: "🔴 Crítico", False: "⚪ Normal"}
     )
     display["insufficient_sample"] = display["insufficient_sample"].map(
-        {True: "⚠️ Insuficiente", False: "Adecuada"}
+        {
+            True: "No cumple el umbral mínimo configurado",
+            False: "Cumple el umbral mínimo configurado",
+        }
     )
     return display.rename(
         columns={
@@ -188,6 +192,8 @@ def _display_groups(ifo_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _render_ai_sections(response: str) -> None:
+    response = strip_internal_data_delimiters(response)
+
     if response == FALLBACK_MESSAGE:
         st.warning(response)
         return
@@ -201,7 +207,10 @@ def _render_ai_sections(response: str) -> None:
 
     headings = list(_DIAGNOSIS_HEADING.finditer(response))
     if not headings:
-        st.info("La respuesta no contiene secciones Hallazgo / Hipótesis.")
+        st.info(
+            "La respuesta no contiene secciones Hallazgo / Hipótesis / "
+            "Acciones recomendadas."
+        )
         st.markdown(response)
         return
 
@@ -213,8 +222,10 @@ def _render_ai_sections(response: str) -> None:
         section_name = heading.group(1).lower()
         if section_name.startswith("hallazgo"):
             st.info("Hallazgo")
-        else:
+        elif section_name.startswith("hip"):
             st.warning("Hipótesis")
+        else:
+            st.subheader("Acciones recomendadas")
         if section_text:
             st.markdown(section_text)
 
@@ -496,10 +507,16 @@ def _render_maintenance_plan(
         "Generar plan de mantenimiento",
         disabled=plan_exists,
     ):
-        st.session_state[plan_key] = generate_maintenance_plan(
-            critical_groups,
-            settings,
-        )
+        try:
+            plan = generate_maintenance_plan(critical_groups, settings)
+        except ValueError:
+            st.error(
+                "No se pudo generar el plan de mantenimiento porque los grupos "
+                "no superaron la validación de consistencia. Verifique los "
+                "grupos analíticos e inténtelo de nuevo."
+            )
+        else:
+            st.session_state[plan_key] = plan
 
     if plan_key in st.session_state:
         _render_ai_sections(st.session_state[plan_key])
