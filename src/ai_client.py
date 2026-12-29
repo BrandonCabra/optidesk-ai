@@ -157,7 +157,19 @@ _SYSTEM_GROUNDING_RULES = (
     "No describas como 'muestra representativa' ni como "
     "'selección representativa' un subconjunto de equipos cuando no se haya "
     "definido un método de selección. Puedes recomendar revisar una selección "
-    "de equipos del grupo, pero sin atribuirle representatividad estadística."
+    "de equipos del grupo, pero sin atribuirle representatividad estadística. "
+    "Terminología oficial: IFO significa exclusivamente 'Índice de Fricción "
+    "Operativa'. No lo expandas como 'Indicador de Falla Operativa' ni le "
+    "asignes otra denominación. "
+    "Definición de reincidencia de OptiDesk AI: reincidencia no significa "
+    "reapertura del mismo ticket. Un ticket de observación se marca recurrente "
+    "cuando existe un ticket anterior del mismo asset_id y de la misma "
+    "category, cuyo close_date es menor o igual al open_date del ticket "
+    "evaluado, y la diferencia entre ese open_date y el close_date anterior "
+    "es estrictamente menor que recurrence_window_days. La definición "
+    "operativa es R = recurrent_ticket_count / ticket_count del grupo en el "
+    "período de observación. No uses 'reapertura' como sinónimo de "
+    "'reincidencia'."
 )
 
 _SYSTEM_DIAGNOSIS_FORMAT = (

@@ -313,6 +313,20 @@ def test_provider_prompts_include_grounding_and_three_sections(
     assert "llamar 'ifo elevado' a su criticidad" in system_prompt
     assert "cada accion recomendada debe vincularse" in system_prompt
     assert "verificaciones no invasivas" in system_prompt
+    assert (
+        "ifo significa exclusivamente 'índice de fricción operativa'" in system_prompt
+    )
+    assert "no lo expandas como 'indicador de falla operativa'" in system_prompt
+    assert "reincidencia no significa reapertura del mismo ticket" in system_prompt
+    assert "mismo asset_id y de la misma category" in system_prompt
+    assert (
+        "close_date es menor o igual al open_date del ticket evaluado" in system_prompt
+    )
+    assert "estrictamente menor que recurrence_window_days" in system_prompt
+    assert (
+        "r = recurrent_ticket_count / ticket_count del grupo en el período "
+        "de observación" in system_prompt
+    )
 
 
 @pytest.mark.parametrize(
